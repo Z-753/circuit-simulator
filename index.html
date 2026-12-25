@@ -84,7 +84,8 @@ input[type=range]{width:100%;accent-color:var(--accent)}
       <li>電池、LED、電流計是有方向的。從 ＋ 極（正極）拖到 − 極，電流計和 LED 則從電流進入的一端拖到流出的一端。</li>
       <li>只點一下電路板，會放出預設長度的元件。導線可以拖很長，經過的格點都會連通，兩條導線交會在格點上也會連通。</li>
       <li>電流計要串聯在電路中，電壓計要並聯在要量的元件兩端。</li>
-      <li>點選「選取」後點元件，可以調整數值、翻轉方向或刪除，也可以按鍵盤的 Delete。點開關會直接切換開關。</li>
+      <li>點選「選取」後點元件，可以調整數值、旋轉、翻轉方向或刪除，也可以按鍵盤的 Delete。點一下開關會切換開關。</li>
+      <li>在「選取」模式下拖曳元件可以移動它，原本接在它身上的導線會自動補線連回去。拖曳導線的兩端可以拉長或縮短，拖曳導線中間會整條移動。</li>
       <li>導線顏色代表電位：電池負極為 0 V，越接近橘色電位越高。白色小點是電流（規定為正電荷流動的方向），藍色帶 − 號的圓球是電子，電子實際移動的方向和電流剛好相反。可以用「流動顯示」切換，移動越快代表電流越大。</li>
     </ul>
   </section>
@@ -422,12 +423,139 @@ input[type=range]{width:100%;accent-color:var(--accent)}
     return null;
   }
 
+  /* ---------- moving objects ---------- */
+  var mv=null;
+  function onSeg(o,P){
+    if(o.type!=="wire")return false;
+    var a=o.a,b=o.b;
+    if(a[0]===b[0])return P[0]===a[0]&&P[1]>=Math.min(a[1],b[1])&&P[1]<=Math.max(a[1],b[1]);
+    return P[1]===a[1]&&P[0]>=Math.min(a[0],b[0])&&P[0]<=Math.max(a[0],b[0]);
+  }
+  function touched(c,P){
+    for(var i=0;i<comps.length;i++){
+      var o=comps[i];if(o===c||o.bridge)continue;
+      if(o.type==="wire"){if(onSeg(o,P))return true}
+      else if((o.a[0]===P[0]&&o.a[1]===P[1])||(o.b[0]===P[0]&&o.b[1]===P[1]))return true;
+    }
+    return false;
+  }
+  function ptsOf(A,B){
+    var r=[],dx=Math.sign(B[0]-A[0]),dy=Math.sign(B[1]-A[1]),x=A[0],y=A[1];
+    r.push([x,y]);
+    while(x!==B[0]||y!==B[1]){x+=dx;y+=dy;r.push([x,y])}
+    return r;
+  }
+  function occupancy(c){
+    var occ={};
+    comps.forEach(function(o){
+      if(o===c||o.bridge)return;
+      if(o.type==="wire")ptsOf(o.a,o.b).forEach(function(p){occ[key(p)]=1});
+      else{occ[key(o.a)]=1;occ[key(o.b)]=1}
+    });
+    return occ;
+  }
+  function netOf(c,P){
+    var adj={};
+    comps.forEach(function(o){
+      if(o===c||o.bridge||o.type!=="wire")return;
+      var pts=ptsOf(o.a,o.b);
+      for(var i=1;i<pts.length;i++){
+        var k1=key(pts[i-1]),k2=key(pts[i]);
+        (adj[k1]=adj[k1]||[]).push(k2);(adj[k2]=adj[k2]||[]).push(k1);
+      }
+    });
+    var seen={},st=[key(P)];seen[st[0]]=1;
+    while(st.length){var k=st.pop();(adj[k]||[]).forEach(function(n){if(!seen[n]){seen[n]=1;st.push(n)}})}
+    return seen;
+  }
+  // Wires joining the old terminal P to its new place Q, routed so they never touch the part's other
+  // terminal or another circuit's wires. Returns [] when no clean route exists.
+  function bridge(P,Q,avoid,c){
+    if(P[0]===Q[0]&&P[1]===Q[1])return[];
+    var av={};avoid.forEach(function(p){av[key(p)]=1});
+    if(av[key(Q)])return[];
+    var occ=occupancy(c),net=netOf(c,P),kp=key(P),kq=key(Q);
+    var routes=(P[0]===Q[0]||P[1]===Q[1])?[[P,Q]]:[[P,[Q[0],P[1]],Q],[P,[P[0],Q[1]],Q]];
+    for(var r=0;r<routes.length;r++){
+      var R=routes[r],ok=true;
+      for(var i=1;i<R.length;i++){
+        ptsOf(R[i-1],R[i]).forEach(function(p){
+          var k=key(p);if(k===kp||k===kq)return;
+          if(av[k]||(occ[k]&&!net[k]))ok=false;
+        });
+      }
+      if(ok){
+        var out=[];
+        for(var j=1;j<R.length;j++){var w=W(R[j-1][0],R[j-1][1],R[j][0],R[j][1]);w.bridge=true;out.push(w)}
+        return out;
+      }
+    }
+    return[];
+  }
+  function applyMove(p){
+    var m=mv,c=m.c,o=m.orig;
+    comps=comps.filter(function(x){return m.bridges.indexOf(x)<0});
+    var na=o.a.slice(),nb=o.b.slice();
+    if(m.mode==="body"){
+      var dx=p[0]-m.start[0],dy=p[1]-m.start[1];
+      var minx=Math.min(o.a[0],o.b[0]),maxx=Math.max(o.a[0],o.b[0]),miny=Math.min(o.a[1],o.b[1]),maxy=Math.max(o.a[1],o.b[1]);
+      dx=Math.max(-minx,Math.min(COLS-maxx,dx));dy=Math.max(-miny,Math.min(ROWS-maxy,dy));
+      na=[o.a[0]+dx,o.a[1]+dy];nb=[o.b[0]+dx,o.b[1]+dy];
+    }else{
+      var fixed=m.mode==="endA"?o.b:o.a,ne=endFor(fixed,p,"wire");
+      if(ne[0]===fixed[0]&&ne[1]===fixed[1])ne=(m.mode==="endA"?o.a:o.b).slice();
+      if(m.mode==="endA")na=ne;else nb=ne;
+    }
+    c.a=na;c.b=nb;
+    var br=[];
+    if(m.mode==="body"){
+      if(touched(c,o.a))br=br.concat(bridge(o.a,na,[o.b,nb],c));
+      if(touched(c,o.b))br=br.concat(bridge(o.b,nb,[o.a,na],c));
+    }
+    m.bridges=br;comps=comps.concat(br);dirty=true;
+  }
+  function endMove(cancel){
+    var m=mv;mv=null;
+    if(cancel){
+      comps=comps.filter(function(x){return m.bridges.indexOf(x)<0});
+      m.c.a=m.orig.a;m.c.b=m.orig.b;
+    }else{
+      m.bridges.forEach(function(w){w.bridge=false});
+      if(!m.moved&&m.c.type==="sw")m.c.on=!m.c.on;
+    }
+    cv.style.cursor=tool==="select"?"grab":"crosshair";
+    dirty=true;panel();
+  }
+  function rotateSel(){
+    var c=sel;if(!c)return;
+    var dx=c.b[0]-c.a[0],dy=c.b[1]-c.a[1],opts=[[-dy,dx],[dy,-dx]],nb=null;
+    for(var i=0;i<2&&!nb;i++){
+      var t=[c.a[0]+opts[i][0],c.a[1]+opts[i][1]];
+      if(t[0]>=0&&t[0]<=COLS&&t[1]>=0&&t[1]<=ROWS)nb=t;
+    }
+    if(!nb)return;
+    var ob=c.b;c.b=nb;
+    if(touched(c,ob))bridge(ob,nb,[c.a],c).forEach(function(w){w.bridge=false;comps.push(w)});
+    dirty=true;
+  }
+
   cv.addEventListener("pointerdown",function(e){
     var p=snap(e);
     if(tool==="select"){
       var h=hit(e);
-      if(h&&h.type==="sw"){h.on=!h.on}
-      sel=h;dirty=true;panel();return;
+      sel=h;dirty=true;panel();
+      if(h){
+        cv.setPointerCapture(e.pointerId);
+        var r=cv.getBoundingClientRect(),s=r.width/COLS,px=e.clientX-r.left,py=e.clientY-r.top,mode="body";
+        if(h.type==="wire"){
+          var tol=Math.max(10,s*.4);
+          if(Math.hypot(px-h.a[0]*s,py-h.a[1]*s)<tol)mode="endA";
+          else if(Math.hypot(px-h.b[0]*s,py-h.b[1]*s)<tol)mode="endB";
+        }
+        mv={c:h,mode:mode,start:p,orig:{a:h.a.slice(),b:h.b.slice()},bridges:[],moved:false};
+        cv.style.cursor="grabbing";
+      }
+      return;
     }
     cv.setPointerCapture(e.pointerId);
     drag={a:p,b:p};
@@ -435,10 +563,16 @@ input[type=range]{width:100%;accent-color:var(--accent)}
     dirty=true;
   });
   cv.addEventListener("pointermove",function(e){
-    if(!drag)return;
-    var p=snap(e);drag.b=endFor(drag.a,p,tool);dirty=true;
+    var p=snap(e);
+    if(mv){
+      if(!mv.moved&&p[0]===mv.start[0]&&p[1]===mv.start[1])return;
+      mv.moved=true;applyMove(p);return;
+    }
+    if(!drag){if(tool==="select")cv.style.cursor=hit(e)?"grab":"default";return}
+    drag.b=endFor(drag.a,p,tool);dirty=true;
   });
   function finish(e){
+    if(mv){endMove(false);return}
     if(!drag)return;
     var a=drag.a,b=drag.b;drag=null;
     if(a[0]!==b[0]||a[1]!==b[1]){
@@ -450,7 +584,10 @@ input[type=range]{width:100%;accent-color:var(--accent)}
     dirty=true;panel();
   }
   cv.addEventListener("pointerup",finish);
-  cv.addEventListener("pointercancel",function(){drag=null;dirty=true});
+  cv.addEventListener("pointercancel",function(){
+    if(mv){endMove(true);return}
+    drag=null;dirty=true;
+  });
   window.addEventListener("keydown",function(e){
     if(e.target&&/INPUT|TEXTAREA/.test(e.target.tagName))return;
     if((e.key==="Delete"||e.key==="Backspace")&&sel){e.preventDefault();del()}
@@ -506,7 +643,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
     if(c.type==="amm")h+=fld("電流計內阻","ra",0.001,5,0.001,c.ra,"Ω")+'<p class="sub" style="margin:0;font-size:13px">真實的電流計內阻很小，調大會影響電路的電流。</p>';
     if(c.type==="volt")h+=fld("電壓計內阻","rvlog",3,7,0.5,Math.log10(c.rv),"")+'<p class="sub" style="margin:0;font-size:13px">真實的電壓計內阻很大，調小會分走一部分電流。</p>';
     if(c.type==="sw")h+='<div class="acts"><button class="btn" id="tg">'+(c.on?"斷開開關":"閉合開關")+'</button></div>';
-    h+='<div class="acts">'+(c.type!=="wire"?'<button class="btn" id="fl">翻轉方向</button>':'')+'<button class="btn danger" id="dl">刪除</button></div>';
+    h+='<div class="acts"><button class="btn" id="rt">旋轉 90°</button>'+(c.type!=="wire"?'<button class="btn" id="fl">翻轉方向</button>':'')+'<button class="btn danger" id="dl">刪除</button></div>';
     if(c.type==="led")h+='<p class="sub" style="margin:0;font-size:13px">LED 的顏色不同，導通電壓也不同。電流從三角形尖端流出。</p>';
     el.innerHTML=h;
     [].forEach.call(el.querySelectorAll("input[data-p]"),function(inp){
@@ -522,6 +659,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
       b.onclick=function(){c.col=b.dataset.lc;c.vf=LEDVF[c.col];dirty=true;panel()};
     });
     if($("tg"))$("tg").onclick=function(){c.on=!c.on;dirty=true;panel()};
+    if($("rt"))$("rt").onclick=rotateSel;
     if($("fl"))$("fl").onclick=function(){var t=c.a;c.a=c.b;c.b=t;dirty=true};
     $("dl").onclick=del;
     kv();
